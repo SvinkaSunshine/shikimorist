@@ -38,19 +38,49 @@ async function auth_set(data) { await store_set({ auth: data }); }
 let authTabId = null;
 let authResolve = null;
 let authReject  = null;
+let authState = null;
+let authCodeVerifier = null;
 
-function auth_build_url() {
-  return `${HOST}/oauth/authorize?client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&response_type=code&scope=`;
+function auth_random_value() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
 }
 
-async function auth_exchange(code) {
+async function auth_build_url() {
+  authState = auth_random_value();
+  authCodeVerifier = auth_random_value() + auth_random_value().slice(0, 20);
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(authCodeVerifier)
+  );
+  const challenge = btoa(String.fromCharCode(...new Uint8Array(digest)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+
+  const params = new URLSearchParams({
+    client_id: CLIENT_ID,
+    redirect_uri: REDIRECT_URI,
+    response_type: 'code',
+    scope: 'user_rates',
+    state: authState,
+    code_challenge: challenge,
+    code_challenge_method: 'S256'
+  });
+  return `${HOST}/oauth/authorize?${params}`;
+}
+
+async function auth_exchange(code, codeVerifier) {
   const resp = await fetch(`${HOST}/oauth/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
     body: JSON.stringify({
       grant_type: 'authorization_code',
       client_id: CLIENT_ID, client_secret: CLIENT_SECRET,
-      code, redirect_uri: REDIRECT_URI
+      code, redirect_uri: REDIRECT_URI, code_verifier: codeVerifier
     })
   });
   if (!resp.ok) throw new Error('exchange failed ' + resp.status);
@@ -82,17 +112,30 @@ function auth_expired(auth) {
 
 function tab_on_update(tabId, info) {
   if (tabId !== authTabId || !info.url) return;
-  const m = info.url.match(/\/oauth\/authorize\/([^\/]+?)\/?$/);
-  if (!m) return;
+  const url = new URL(info.url);
+  if (url.hostname !== new URL(HOST).hostname) return;
+  const m = url.pathname.match(/\/oauth\/authorize\/([^\/]+?)\/?$/);
+  const code = url.searchParams.get('code') || (m && decodeURIComponent(m[1]));
+  if (!code) return;
 
-  const code = m[1];
   const tid = authTabId;
+  const expectedState = authState;
+  const codeVerifier = authCodeVerifier;
   authTabId = null;
+  authState = authCodeVerifier = null;
   chrome.tabs.onUpdated.removeListener(tab_on_update);
   chrome.tabs.onRemoved.removeListener(tab_on_remove);
   chrome.tabs.remove(tid, () => {});
 
-  auth_exchange(code).then(async data => {
+  const returnedState = url.searchParams.get('state');
+  if (!expectedState || (returnedState && returnedState !== expectedState)) {
+    const r = authReject;
+    authResolve = authReject = null;
+    if (r) r(new Error('OAuth state mismatch'));
+    return;
+  }
+
+  auth_exchange(code, codeVerifier).then(async data => {
     await auth_set(data);
     const r = authResolve;
     authResolve = authReject = null;
@@ -108,6 +151,7 @@ function tab_on_update(tabId, info) {
 function tab_on_remove(tabId) {
   if (tabId !== authTabId) return;
   authTabId = null;
+  authState = authCodeVerifier = null;
   chrome.tabs.onUpdated.removeListener(tab_on_update);
   chrome.tabs.onRemoved.removeListener(tab_on_remove);
   const r = authReject;
@@ -121,16 +165,21 @@ function sign_in() {
     authReject  = reject;
     chrome.tabs.query({ active: true, currentWindow: true }, tabs => {
       const prevTabId = tabs[0] ? tabs[0].id : null;
-      chrome.tabs.create({ active: true, url: auth_build_url() }, tab => {
-        authTabId = tab.id;
-        chrome.tabs.onUpdated.addListener(tab_on_update);
-        chrome.tabs.onRemoved.addListener(tab_on_remove);
+      auth_build_url().then(url => {
+        chrome.tabs.create({ active: true, url }, tab => {
+          authTabId = tab.id;
+          chrome.tabs.onUpdated.addListener(tab_on_update);
+          chrome.tabs.onRemoved.addListener(tab_on_remove);
 
-        const origResolve = authResolve;
-        authResolve = (val) => {
-          if (prevTabId) chrome.tabs.update(prevTabId, { active: true }, () => {});
-          origResolve(val);
-        };
+          const origResolve = authResolve;
+          authResolve = (val) => {
+            if (prevTabId) chrome.tabs.update(prevTabId, { active: true }, () => {});
+            origResolve(val);
+          };
+        });
+      }).catch(err => {
+        authResolve = authReject = null;
+        reject(err);
       });
     });
   });
